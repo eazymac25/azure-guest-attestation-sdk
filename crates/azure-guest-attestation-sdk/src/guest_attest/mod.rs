@@ -291,49 +291,59 @@ where
 // TPM / attestation parameter types
 // ---------------------------------------------------------------------------
 
-/// Encode client-data fields as unpadded base64url, preserving their wire encodings.
-pub(crate) fn build_bound_client_data(os: &OsInfo, client_payload: &str) -> io::Result<String> {
-    if !client_payload.trim().is_empty() {
-        let payload: serde_json::Value = serde_json::from_str(client_payload).map_err(|error| {
+/// Encode OS information and caller fields as unpadded base64url JSON.
+/// Fetch ArmID lazily when the caller has not supplied an override.
+pub(crate) fn build_runtime_data(
+    os: &OsInfo,
+    client_data: &str,
+    fetch_arm_id: impl FnOnce() -> io::Result<String>,
+) -> io::Result<String> {
+    let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(client_data)
+        .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("ClientPayload must be a JSON object: {error}"),
+                format!("RuntimeData must be a JSON object: {error}"),
             )
         })?;
-        if !payload.is_object() {
+    if fields.contains_key("OsInfo") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "RuntimeData.OsInfo is detected automatically and cannot be overridden",
+        ));
+    }
+    if let Some(arm_id) = fields.get("ArmID") {
+        if !arm_id.as_str().is_some_and(|id| !id.trim().is_empty()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "ClientPayload must be a JSON object",
+                "RuntimeData.ArmID must be a non-empty string",
             ));
+        }
+    } else {
+        match fetch_arm_id() {
+            Ok(arm_id) => {
+                fields.insert("ArmID".into(), serde_json::Value::String(arm_id));
+            }
+            Err(error) => {
+                tracing::warn!(target: "guest_attest", %error,
+                    "Could not fetch ArmID from IMDS; omitting RuntimeData.ArmID. Supply ArmID in RuntimeData to override");
+            }
         }
     }
 
-    #[derive(Serialize)]
-    struct BoundClientData<'a> {
-        #[serde(rename = "OSType", serialize_with = "str_as_b64")]
-        os_type: &'a str,
-        #[serde(rename = "OSDistro", serialize_with = "str_as_b64")]
-        os_distro: &'a str,
-        #[serde(rename = "OSVersionMajor")]
-        os_version_major: u32,
-        #[serde(rename = "OSVersionMinor")]
-        os_version_minor: u32,
-        #[serde(rename = "OSBuild", serialize_with = "str_as_b64")]
-        os_build: &'a str,
-        #[serde(rename = "ClientPayload", serialize_with = "client_payload_b64")]
-        client_payload: &'a str,
-    }
-
-    let data = BoundClientData {
-        os_type: &os.os_type,
-        os_distro: &os.distro,
-        os_version_major: os.version_major,
-        os_version_minor: os.version_minor,
-        os_build: &os.build,
-        client_payload,
-    };
+    let mut data = serde_json::Map::new();
+    data.insert(
+        "OsInfo".into(),
+        serde_json::json!({
+            "Type": os.os_type,
+            "Distro": os.distro,
+            "VersionMajor": os.version_major,
+            "VersionMinor": os.version_minor,
+            "Build": os.build,
+        }),
+    );
+    data.extend(fields);
     let json = serde_json::to_vec(&data)
-        .map_err(|error| io::Error::other(format!("boundClientData serialization: {error}")))?;
+        .map_err(|error| io::Error::other(format!("RuntimeData serialization: {error}")))?;
     Ok(base64_url_encode(&json))
 }
 
@@ -422,17 +432,17 @@ impl GuestAttestationParameters {
             .map_err(|e| io::Error::other(format!("attestation params serialization: {e}")))
     }
 
-    /// Serialize a bound request without repeating its six client-data fields at the top level.
-    pub(crate) fn to_json_string_with_bound_client_data(
+    /// Serialize a RuntimeData request without top-level OS fields or ClientPayload.
+    pub(crate) fn to_json_string_with_runtime_data(
         &self,
-        bound_client_data: &str,
+        runtime_data: &str,
     ) -> io::Result<String> {
         #[derive(Serialize)]
-        struct BoundRequest<'a> {
+        struct RuntimeDataRequest<'a> {
             #[serde(rename = "AttestationProtocolVersion")]
             protocol_version: &'a str,
-            #[serde(rename = "boundClientData")]
-            bound_client_data: &'a str,
+            #[serde(rename = "RuntimeData")]
+            runtime_data: &'a str,
             #[serde(rename = "TcgLogs", serialize_with = "as_b64")]
             tcg_logs: &'a [u8],
             #[serde(rename = "TpmInfo")]
@@ -441,9 +451,9 @@ impl GuestAttestationParameters {
             isolation: &'a IsolationInfo,
         }
 
-        let request = BoundRequest {
+        let request = RuntimeDataRequest {
             protocol_version: &self.protocol_version,
-            bound_client_data,
+            runtime_data,
             tcg_logs: &self.tcg_logs,
             tpm_info: &self.tpm_info,
             isolation: &self.isolation,
@@ -1130,7 +1140,7 @@ mod tests {
 
     // GuestAttestationParameters
     #[test]
-    fn bound_client_data_preserves_field_encodings() {
+    fn runtime_data_preserves_json_values() {
         let os = OsInfo {
             os_type: "Linux".into(),
             distro: "Ubuntu".into(),
@@ -1139,9 +1149,10 @@ mod tests {
             build: "123".into(),
             pcr_list: vec![0],
         };
-        let encoded = build_bound_client_data(
+        let encoded = build_runtime_data(
             &os,
-            r#"{"message":"hello","count":42,"flag":true,"object":{"x":1}}"#,
+            r#"{"ArmID":"/subscriptions/test/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm","nonce":"yooooo","count":42,"flag":true,"object":{"x":1},"array":[1,"two"],"nothing":null}"#,
+            || panic!("caller-supplied ArmID must skip IMDS"),
         )
         .unwrap();
         assert!(!encoded.contains(['=', '+', '/']));
@@ -1152,29 +1163,70 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({
-                "OSType": "TGludXg=",
-                "OSDistro": "VWJ1bnR1",
-                "OSVersionMajor": 22,
-                "OSVersionMinor": 4,
-                "OSBuild": "MTIz",
-                "ClientPayload": {
-                    "message": "aGVsbG8=",
-                    "count": "NDI=",
-                    "flag": "dHJ1ZQ==",
-                    "object": "eyJ4IjoxfQ=="
-                }
+                "OsInfo": {
+                    "Type": "Linux",
+                    "Distro": "Ubuntu",
+                    "VersionMajor": 22,
+                    "VersionMinor": 4,
+                    "Build": "123"
+                },
+                "ArmID": "/subscriptions/test/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm",
+                "nonce": "yooooo",
+                "count": 42,
+                "flag": true,
+                "object": {"x": 1},
+                "array": [1, "two"],
+                "nothing": null
             })
         );
     }
 
     #[test]
-    fn bound_client_data_rejects_invalid_client_payload() {
+    fn runtime_data_rejects_invalid_json_and_reserved_fields() {
         let os = OsInfo::detect().unwrap();
-        for payload in ["not json", "[]", "null", r#""text""#] {
-            let error = build_bound_client_data(&os, payload).unwrap_err();
+        for (payload, field) in [
+            ("", "RuntimeData"),
+            ("   ", "RuntimeData"),
+            ("not json", "RuntimeData"),
+            ("[]", "RuntimeData"),
+            ("null", "RuntimeData"),
+            (r#""text""#, "RuntimeData"),
+            ("42", "RuntimeData"),
+            ("true", "RuntimeData"),
+            (r#"{"OsInfo":{"Type":"spoofed"}}"#, "OsInfo"),
+            (r#"{"ArmID":123}"#, "ArmID"),
+            (r#"{"ArmID":null}"#, "ArmID"),
+            (r#"{"ArmID":"  "}"#, "ArmID"),
+        ] {
+            let error = build_runtime_data(&os, payload, || panic!("invalid input must skip IMDS"))
+                .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains("ClientPayload"), "{error}");
+            assert!(error.to_string().contains(field), "{error}");
         }
+    }
+
+    #[test]
+    fn runtime_data_fetches_arm_id_or_omits_it_on_error() {
+        let os = OsInfo::detect().unwrap();
+        let encoded =
+            build_runtime_data(&os, r#"{"nonce":"hello"}"#, || Ok("imds-arm-id".into())).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&base64_url_decode(&encoded).unwrap()).unwrap();
+        assert_eq!(value["ArmID"], "imds-arm-id");
+        assert_eq!(value["nonce"], "hello");
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_ansi(false)
+            .finish();
+        let encoded = tracing::subscriber::with_default(subscriber, || {
+            build_runtime_data(&os, "{}", || Err(io::Error::other("IMDS unavailable")))
+        })
+        .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&base64_url_decode(&encoded).unwrap()).unwrap();
+        assert!(value.get("ArmID").is_none());
+        assert_eq!(value["OsInfo"]["Type"], os.os_type);
     }
 
     #[test]
@@ -1219,11 +1271,12 @@ mod tests {
             build: params.os_build.clone(),
             pcr_list: vec![0],
         };
-        let encoded = build_bound_client_data(&os, &params.client_payload).unwrap();
-        let bound_json = params
-            .to_json_string_with_bound_client_data(&encoded)
-            .unwrap();
-        let bound: serde_json::Value = serde_json::from_str(&bound_json).unwrap();
+        let encoded = build_runtime_data(&os, r#"{"ArmID":"caller-arm-id","key":"value"}"#, || {
+            panic!("caller-supplied ArmID must skip IMDS")
+        })
+        .unwrap();
+        let runtime_json = params.to_json_string_with_runtime_data(&encoded).unwrap();
+        let runtime: serde_json::Value = serde_json::from_str(&runtime_json).unwrap();
         let mut expected = v.clone();
         for field in [
             "OSType",
@@ -1235,8 +1288,8 @@ mod tests {
         ] {
             expected.as_object_mut().unwrap().remove(field);
         }
-        expected["boundClientData"] = serde_json::Value::String(encoded);
-        assert_eq!(bound, expected);
+        expected["RuntimeData"] = serde_json::Value::String(encoded);
+        assert_eq!(runtime, expected);
     }
 
     #[test]

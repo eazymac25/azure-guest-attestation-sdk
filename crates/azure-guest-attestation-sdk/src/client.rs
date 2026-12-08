@@ -78,12 +78,43 @@ pub enum GuestAttestationFormat {
     /// Existing format with OS metadata and `ClientPayload` at the top level.
     #[default]
     Legacy,
-    /// Experimental format with those fields in base64url-encoded `boundClientData`.
+    /// Experimental format with detected `OsInfo` and caller fields in `RuntimeData`.
     ///
-    /// Its encoded string is hashed with SHA-384, and the raw 48-byte digest
-    /// becomes the TPM quote's signed `extraData`. The receiving service must
-    /// support this format and validate the binding.
-    BoundClientData,
+    /// The JSON object is base64url-encoded without padding. Its exact encoded
+    /// string is hashed, and the raw digest becomes the TPM quote's signed
+    /// `extraData`. The receiving service must support this format and validate
+    /// the binding using the selected hash algorithm.
+    RuntimeData {
+        /// SHA-2 digest algorithm. Use [`RuntimeDataHashAlgorithm::default`] for SHA-384.
+        hash_algorithm: RuntimeDataHashAlgorithm,
+    },
+}
+
+/// SHA-2 algorithm binding the encoded `RuntimeData` string to the TPM quote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RuntimeDataHashAlgorithm {
+    /// SHA-256 (32-byte digest).
+    Sha256,
+    /// SHA-384 (48-byte digest, the default).
+    #[default]
+    Sha384,
+}
+
+impl std::str::FromStr for RuntimeDataHashAlgorithm {
+    type Err = std::io::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "sha256" => Ok(Self::Sha256),
+            "sha384" => Ok(Self::Sha384),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Unsupported RuntimeData hash algorithm '{value}'. Expected sha256 or sha384."
+                ),
+            )),
+        }
+    }
 }
 
 /// Type of device to collect evidence from.
@@ -154,11 +185,17 @@ pub struct CvmEvidenceOptions {
 /// Options for [`AttestationClient::attest_guest`].
 #[derive(Debug, Clone, Default)]
 pub struct AttestOptions {
-    /// Client-supplied key/value payload to include in the attestation request.
-    /// Each value will be base64-encoded in the outgoing JSON.
+    /// Client-supplied JSON object to include in the attestation request.
+    ///
+    /// In the default legacy format, each value is individually base64-encoded
+    /// in `ClientPayload`. With [`GuestAttestationFormat::RuntimeData`], fields
+    /// are placed directly alongside detected `OsInfo` with their JSON types
+    /// preserved. `OsInfo` cannot be overridden. A non-empty `ArmID` string
+    /// overrides IMDS; otherwise ArmID is fetched, or omitted with a warning
+    /// if unavailable.
     ///
     /// This is transport-level metadata by default. The opt-in
-    /// [`GuestAttestationFormat::BoundClientData`] format binds it to the TPM
+    /// [`GuestAttestationFormat::RuntimeData`] format binds it to the TPM
     /// quote, but it is **not** bound to the TEE report.
     /// Use [`user_data`](Self::user_data) for data that must be covered by the
     /// TEE hardware signature.
@@ -507,7 +544,7 @@ impl AttestationClient {
         endorsement: Option<&Endorsement>,
         options: Option<&AttestOptions>,
         os: OsInfo,
-        bound_client_data: Option<&str>,
+        runtime_data: Option<&str>,
     ) -> crate::error::Result<AttestationReport> {
         let tcg_logs = guest_attest::collect_tcg_logs(&os);
         let client_payload = options
@@ -529,8 +566,8 @@ impl AttestationClient {
             isolation,
         };
 
-        let json = match bound_client_data {
-            Some(data) => params.to_json_string_with_bound_client_data(data)?,
+        let json = match runtime_data {
+            Some(data) => params.to_json_string_with_runtime_data(data)?,
             None => params.to_json_string()?,
         };
 
@@ -609,10 +646,11 @@ impl AttestationClient {
     ///
     /// `on_request` runs once before submission and can abort by returning an
     /// error, as in [`attest_guest_with_request_callback`](Self::attest_guest_with_request_callback).
-    /// [`GuestAttestationFormat::BoundClientData`] preserves the existing field
-    /// encodings, serializes the six client-data fields once, and binds SHA-384
-    /// of that exact unpadded base64url string into the TPM quote's `extraData`.
-    /// It rejects malformed or non-object `ClientPayload` JSON.
+    /// [`GuestAttestationFormat::RuntimeData`] replaces top-level OS metadata
+    /// and `ClientPayload` with one base64url-encoded JSON object. The selected
+    /// SHA-2 digest of that exact encoded string is bound into the TPM quote's
+    /// `extraData`. It rejects malformed or non-object caller JSON, an `OsInfo`
+    /// override, and a non-string or empty `ArmID`.
     pub fn attest_guest_with_format(
         &self,
         provider: Provider,
@@ -626,15 +664,17 @@ impl AttestationClient {
         let pcr_selection = options.and_then(|o| o.pcr_selection.clone());
         timer.mark("resolve_pcrs");
 
-        let bound_data = match format {
+        let runtime_data = match format {
             GuestAttestationFormat::Legacy => None,
-            GuestAttestationFormat::BoundClientData => {
+            GuestAttestationFormat::RuntimeData { hash_algorithm } => {
                 let os = OsInfo::detect()?;
                 let client_payload = options
                     .and_then(|options| options.client_payload.as_deref())
-                    .unwrap_or("");
-                let encoded = guest_attest::build_bound_client_data(&os, client_payload)?;
-                Some((os, encoded))
+                    .unwrap_or("{}");
+                let encoded = guest_attest::build_runtime_data(&os, client_payload, || {
+                    guest_attest::ImdsClient::new().get_arm_id()
+                })?;
+                Some((os, encoded, hash_algorithm))
             }
         };
 
@@ -669,18 +709,18 @@ impl AttestationClient {
             device_type: DeviceType::Tpm,
             pcr_selection,
         };
-        let device_evidence = match &bound_data {
-            Some((_, encoded)) => self.get_tpm_evidence(
+        let device_evidence = match &runtime_data {
+            Some((_, encoded, hash_algorithm)) => self.get_tpm_evidence(
                 dev_opts.pcr_selection.as_deref(),
-                &crate::crypto::sha384(encoded.as_bytes()),
+                &crate::crypto::runtime_data_digest(encoded.as_bytes(), *hash_algorithm),
             )?,
             None => self.get_device_evidence(Some(&dev_opts))?,
         };
         timer.mark("device_evidence");
 
         // 4. Build the attestation report (request JSON)
-        let report = match bound_data {
-            Some((os, encoded)) => self.create_attestation_report_with_os(
+        let report = match runtime_data {
+            Some((os, encoded, _)) => self.create_attestation_report_with_os(
                 &device_evidence,
                 cvm_evidence.as_ref(),
                 None,
@@ -924,6 +964,28 @@ mod tests {
     use super::*;
     use std::io;
 
+    #[test]
+    fn runtime_data_hash_binds_encoded_string_with_selected_algorithm() {
+        use sha2::{Digest, Sha256, Sha384};
+
+        let encoded = guest_attest::base64_url_encode(br#"{"nonce":"yooooo"}"#);
+        for (name, expected) in [
+            ("sha256", Sha256::digest(encoded.as_bytes()).to_vec()),
+            ("sha384", Sha384::digest(encoded.as_bytes()).to_vec()),
+        ] {
+            let algorithm = name.parse::<RuntimeDataHashAlgorithm>().unwrap();
+            assert_eq!(
+                crate::crypto::runtime_data_digest(encoded.as_bytes(), algorithm),
+                expected
+            );
+        }
+        for name in ["sha1", "sha386", "sha512", ""] {
+            let error = name.parse::<RuntimeDataHashAlgorithm>().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("sha256 or sha384"));
+        }
+    }
+
     #[cfg(vtpm_tests)]
     fn fake_guest_request_ak_cert(_tpm: &Tpm) -> io::Result<Vec<u8>> {
         Ok(b"fixture-ak-cert".to_vec())
@@ -962,7 +1024,9 @@ mod tests {
         );
         let request: serde_json::Value = serde_json::from_str(&captured).unwrap();
         assert_eq!(request["IsolationInfo"]["Type"], "TrustedLaunch");
-        assert!(request.get("boundClientData").is_none());
+        assert!(request.get("RuntimeData").is_none());
+        assert!(request.get("OSType").is_some());
+        assert_eq!(request["ClientPayload"], serde_json::json!({}));
         let quote = base64::engine::general_purpose::STANDARD
             .decode(request["TpmInfo"]["PcrQuote"].as_str().unwrap())
             .unwrap();
@@ -975,7 +1039,7 @@ mod tests {
 
     #[cfg(vtpm_tests)]
     #[test]
-    fn vtpm_bound_client_data_matches_signed_quote() {
+    fn vtpm_runtime_data_matches_signed_quote_for_each_hash() {
         use crate::tpm::types::{parse_quote_attestation, TpmtSignature, ALG_SHA256};
         use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
         use base64::Engine;
@@ -994,67 +1058,79 @@ mod tests {
         let client = AttestationClient::from_tpm(tpm);
         let options = AttestOptions {
             pcr_selection: Some(vec![0, 1]),
-            client_payload: Some(r#"{"nonce":"hello"}"#.into()),
+            client_payload: Some(r#"{"ArmID":"caller-arm-id","nonce":"yooooo"}"#.into()),
             ..Default::default()
         };
-        let mut captured = String::new();
-        let result = client
-            .attest_guest_with_format(
-                Provider::Loopback,
-                Some(&options),
-                GuestAttestationFormat::BoundClientData,
-                |request| {
-                    captured = request.to_string();
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(captured, result.request_json);
-        let request: serde_json::Value = serde_json::from_str(&captured).unwrap();
-        let encoded = request["boundClientData"].as_str().unwrap();
-        let decoded = URL_SAFE_NO_PAD.decode(encoded).unwrap();
-        let client_data: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
-        for field in [
-            "OSType",
-            "OSDistro",
-            "OSVersionMajor",
-            "OSVersionMinor",
-            "OSBuild",
-            "ClientPayload",
+        for (hash_algorithm, digest_len) in [
+            (RuntimeDataHashAlgorithm::Sha256, 32),
+            (RuntimeDataHashAlgorithm::default(), 48),
         ] {
-            assert!(request.get(field).is_none(), "{field} remains at top level");
-            assert!(client_data.get(field).is_some(), "{field} was not moved");
+            let mut captured = String::new();
+            let result = client
+                .attest_guest_with_format(
+                    Provider::Loopback,
+                    Some(&options),
+                    GuestAttestationFormat::RuntimeData { hash_algorithm },
+                    |request| {
+                        captured = request.to_string();
+                        Ok(())
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{hash_algorithm:?}: {error}"));
+            assert_eq!(captured, result.request_json);
+            assert_eq!(
+                result.encoded_request,
+                guest_attest::base64_url_encode(captured.as_bytes())
+            );
+            let request: serde_json::Value = serde_json::from_str(&captured).unwrap();
+            let encoded = request["RuntimeData"].as_str().unwrap();
+            let decoded = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+            let client_data: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+            for field in [
+                "OSType",
+                "OSDistro",
+                "OSVersionMajor",
+                "OSVersionMinor",
+                "OSBuild",
+                "ClientPayload",
+                "boundClientData",
+            ] {
+                assert!(request.get(field).is_none(), "{field} remains at top level");
+            }
+            assert_eq!(client_data.as_object().unwrap().len(), 3);
+            assert_eq!(client_data["ArmID"], "caller-arm-id");
+            assert_eq!(client_data["nonce"], "yooooo");
+            assert_eq!(
+                client_data["OsInfo"]["Type"],
+                OsInfo::detect().unwrap().os_type
+            );
+            let quote = STANDARD
+                .decode(request["TpmInfo"]["PcrQuote"].as_str().unwrap())
+                .unwrap();
+            let parsed = parse_quote_attestation(&quote).unwrap();
+            let hash = |bytes: &[u8]| match hash_algorithm {
+                RuntimeDataHashAlgorithm::Sha256 => Sha256::digest(bytes).to_vec(),
+                RuntimeDataHashAlgorithm::Sha384 => Sha384::digest(bytes).to_vec(),
+            };
+            assert_eq!(parsed.extra_data, hash(encoded.as_bytes()));
+            assert_eq!(parsed.extra_data.len(), digest_len);
+            assert_ne!(parsed.extra_data, hash(&decoded));
+            assert_ne!(parsed.extra_data, hash(format!("{encoded}A").as_bytes()));
+            let signature = TpmtSignature::Rsassa {
+                hash_alg: ALG_SHA256,
+                sig: STANDARD
+                    .decode(request["TpmInfo"]["PcrSignature"].as_str().unwrap())
+                    .unwrap(),
+            };
+            client
+                .tpm()
+                .verify_signature(
+                    attestation::AK_PERSISTENT_HANDLE,
+                    &Sha256::digest(&quote),
+                    &signature,
+                )
+                .unwrap();
         }
-        assert_eq!(client_data.as_object().unwrap().len(), 6);
-        assert_eq!(client_data["ClientPayload"]["nonce"], "aGVsbG8=");
-        let quote = STANDARD
-            .decode(request["TpmInfo"]["PcrQuote"].as_str().unwrap())
-            .unwrap();
-        let parsed = parse_quote_attestation(&quote).unwrap();
-        assert_eq!(
-            parsed.extra_data,
-            Sha384::digest(encoded.as_bytes()).to_vec()
-        );
-        assert_eq!(parsed.extra_data.len(), 48);
-        assert_ne!(parsed.extra_data, Sha384::digest(&decoded).to_vec());
-        assert_ne!(
-            parsed.extra_data,
-            Sha384::digest(format!("{encoded}A").as_bytes()).to_vec()
-        );
-        let signature = TpmtSignature::Rsassa {
-            hash_alg: ALG_SHA256,
-            sig: STANDARD
-                .decode(request["TpmInfo"]["PcrSignature"].as_str().unwrap())
-                .unwrap(),
-        };
-        client
-            .tpm()
-            .verify_signature(
-                attestation::AK_PERSISTENT_HANDLE,
-                &Sha256::digest(&quote),
-                &signature,
-            )
-            .unwrap();
     }
 
     #[cfg(vtpm_tests)]

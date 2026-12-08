@@ -21,15 +21,23 @@
 
 use std::io;
 
-pub(crate) fn sha384(data: &[u8]) -> Vec<u8> {
+use crate::client::RuntimeDataHashAlgorithm;
+
+pub(crate) fn runtime_data_digest(data: &[u8], algorithm: RuntimeDataHashAlgorithm) -> Vec<u8> {
     #[cfg(feature = "symcrypt")]
     {
-        symcrypt::hash::sha384(data).to_vec()
+        match algorithm {
+            RuntimeDataHashAlgorithm::Sha256 => symcrypt::hash::sha256(data).to_vec(),
+            RuntimeDataHashAlgorithm::Sha384 => symcrypt::hash::sha384(data).to_vec(),
+        }
     }
     #[cfg(not(feature = "symcrypt"))]
     {
-        use sha2::{Digest, Sha384};
-        Sha384::digest(data).to_vec()
+        use sha2::{Digest, Sha256, Sha384};
+        match algorithm {
+            RuntimeDataHashAlgorithm::Sha256 => Sha256::digest(data).to_vec(),
+            RuntimeDataHashAlgorithm::Sha384 => Sha384::digest(data).to_vec(),
+        }
     }
 }
 
