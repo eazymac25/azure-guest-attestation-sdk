@@ -1,5 +1,6 @@
 <#
 PowerShell setup script for development environment.
+Supports Windows PowerShell 5.1 and PowerShell 7.
 Installs rustup (if missing) and installs cbindgen via cargo.
 Run as a normal user; rustup installs to the user's profile.
 #>
@@ -37,7 +38,12 @@ if (Test-Path $CargoBin) {
 }
 
 # Prefer the rustup on PATH, otherwise fall back to the rustup.exe inside the user's cargo bin directory
-$RustupCmd = (Get-Command rustup -ErrorAction SilentlyContinue)?.Source
+$RustupCommand = Get-Command rustup -ErrorAction SilentlyContinue
+$RustupCmd = if ($null -ne $RustupCommand) {
+    $RustupCommand.Source
+} else {
+    $null
+}
 if (-not $RustupCmd -and (Test-Path (Join-Path $CargoBin 'rustup.exe'))) {
     $RustupCmd = Join-Path $CargoBin 'rustup.exe'
 }

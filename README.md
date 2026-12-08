@@ -350,7 +350,7 @@ Commands:
    * For TDX: fetches a TD quote via IMDS.
    * Output defaults to hex; `--base64` switches to standard base64.
 
-* `azure-guest-attest guest-attest [--provider loopback|maa] [--endpoint <MAA_URL>] [--user-data <DATA>] [--verify-user-data] [--decode] [--show-request]`
+* `azure-guest-attest guest-attest [--provider loopback|maa] [--endpoint <MAA_URL>] [--user-data <DATA>] [--verify-user-data] [--bind-client-data] [--decode] [--show-request] [--save-request <PATH>]`
    * Collects TPM + TEE evidence, builds a GuestAttestationParameters JSON payload, base64url encodes it and submits to the selected provider.
    * Providers:
       * `loopback` (default): Returns an echo token embedding the request (testing only).
@@ -359,14 +359,39 @@ Commands:
      `cvm-report`) is staged into the user-data NV index, so the platform carries it as
      `user-data` in the runtime claims. Since `report_data` is a hash over those claims,
      the value is covered by the hardware signature.
-      * This differs from `--client-payload`, which is transport-level metadata in the
-        request JSON and is **not** bound to the TEE report. Use `--user-data` for a nonce.
+      * This differs from `--client-payload`, which is transport-level metadata by
+        default and is **not** bound to the TEE report. Use `--user-data` for a
+        TEE-bound nonce, or `--bind-client-data` to bind client data to the TPM quote.
+   * `--bind-client-data` enables an **experimental, opt-in** request format:
+      * `OSType`, `OSDistro`, `OSVersionMajor`, `OSVersionMinor`, `OSBuild`, and
+        `ClientPayload` move out of the top level into one compact JSON object.
+        Their existing wire encodings are preserved, including base64 OS strings
+        and individual `ClientPayload` values.
+      * That object is base64url-encoded without padding and sent as the top-level
+        `boundClientData` string. Its exact UTF-8 bytes are hashed with SHA-384.
+        The raw 48-byte digest is passed as `TPM2_Quote.qualifyingData`, becoming
+        the signed `TPMS_ATTEST.extraData` field in `TpmInfo.PcrQuote`.
+      * PCR selection and the quote's RSASSA/SHA-256 signing scheme are unchanged.
+        This binds client data to the TPM quote, not the TEE report.
+      * `--client-payload` must contain a JSON object; malformed or non-object
+        JSON is rejected in this mode.
+      * Requires a receiving service that supports this schema and validates the
+        quote signature and `boundClientData` digest. Existing defaults are
+        unchanged. This option is not available for TPM-free `tee-attest`.
+      * Works with `--show-request` and `--save-request`; the saved request is the
+        same bound request submitted to the provider.
    * `--verify-user-data` requires explicit `--user-data` and checks its parsed bytes against the returned JWT's hex-encoded runtime `user-data` claim under `x-ms-isolation-tee.x-ms-runtime` or `x-ms-runtime`.
      Exact bytes or the full 64-byte zero-padded value are accepted; missing, malformed, conflicting, or mismatched claims cause exit code 2.
      The check runs without `--decode`; with `--json`, the result includes `user_data_verified`, sets `passed` to false on failure, and includes an `error`.
      This checks claim contents, not the JWT signature, and fails for loopback echo tokens because they have no JWT runtime claims.
    * `--decode` attempts to parse the returned token as JWT and pretty-print header & payload JSON.
    * `--show-request` prints the original JSON prior to encoding.
+   * `--save-request <PATH>` saves that request as pretty-printed JSON before provider
+     submission, including for TrustedLaunch VMs and the loopback provider. The file
+     remains available if submission or token processing fails. Existing files are
+     overwritten; a write failure aborts submission. Parent directories must exist.
+     This saves the request, not the returned token or the encoded HTTP wrapper.
+     Request files contain VM evidence; handle them as diagnostic data.
 
 Examples:
 
@@ -383,6 +408,12 @@ azure-guest-attest guest-attest --provider loopback --show-request --decode
 # Guest attestation against MAA shared WEU endpoint
 azure-guest-attest guest-attest --provider maa --decode
 
+# Save the request before submitting (also works on TrustedLaunch VMs)
+azure-guest-attest guest-attest --provider maa --save-request .\guest-request.json
+
+# Bind OS metadata and ClientPayload to the TPM quote (test endpoint must support this format)
+azure-guest-attest guest-attest --provider maa --endpoint "https://<test-instance>.attest.azure.net" --bind-client-data --save-request .\bound-request.json
+
 # Require the returned runtime claims to contain the supplied user data
 azure-guest-attest guest-attest --provider maa --user-data utf8:hello --verify-user-data
 
@@ -398,7 +429,7 @@ The `tee-attest` subcommand performs platform isolation attestation directly aga
 
 Command:
 
-* `azure-guest-attest tee-attest [--endpoint <MAA_PLATFORM_URL>] [--user-data <DATA>] [--decode] [--show-request] [--force-snp] [--force-tdx]`
+* `azure-guest-attest tee-attest [--endpoint <MAA_PLATFORM_URL>] [--user-data <DATA>] [--decode] [--show-request] [--save-request <PATH>] [--force-snp] [--force-tdx]`
    * `--endpoint` MAA platform endpoint. Use the TDX or SNP path depending on the detected or desired report type:
       * TDX: `https://<region>.attest.azure.net/attest/TdxVm?api-version=2023-04-01-preview`
       * SNP: `https://<region>.attest.azure.net/attest/SevSnpVm?api-version=2022-08-01`
@@ -408,6 +439,8 @@ Command:
      report via the runtime claims — see `guest-attest` above for the mechanism.
    * `--decode` Pretty-print JWT header & payload (no signature verification) if the response looks like a JWT.
    * `--show-request` Prints the JSON payload sent to MAA (after IMDS quote / VCEK fetch where applicable).
+   * `--save-request <PATH>` Saves the SNP or TDX request as pretty-printed JSON before
+     submission, with the same overwrite and failure behavior as `guest-attest`.
    * `--force-snp` / `--force-tdx` Override the detected type for testing (does not transform evidence; only affects warnings).
 
 Payload Shape (sent to MAA):
@@ -437,6 +470,9 @@ azure-guest-attest tee-attest --endpoint "https://sharedweu.weu.attest.azure.net
 
 # Show raw request JSON for inspection
 azure-guest-attest tee-attest --show-request
+
+# Save the request without changing normal command output
+azure-guest-attest tee-attest --save-request .\tee-request.json
 
 # Force treat evidence as SNP (testing mismatch warning behavior)
 azure-guest-attest tee-attest --force-snp

@@ -232,7 +232,7 @@ pub enum TeeProof {
 // Serde helpers
 // ---------------------------------------------------------------------------
 
-fn as_b64<S>(data: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
+fn as_b64<S>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -290,6 +290,52 @@ where
 // ---------------------------------------------------------------------------
 // TPM / attestation parameter types
 // ---------------------------------------------------------------------------
+
+/// Encode client-data fields as unpadded base64url, preserving their wire encodings.
+pub(crate) fn build_bound_client_data(os: &OsInfo, client_payload: &str) -> io::Result<String> {
+    if !client_payload.trim().is_empty() {
+        let payload: serde_json::Value = serde_json::from_str(client_payload).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("ClientPayload must be a JSON object: {error}"),
+            )
+        })?;
+        if !payload.is_object() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ClientPayload must be a JSON object",
+            ));
+        }
+    }
+
+    #[derive(Serialize)]
+    struct BoundClientData<'a> {
+        #[serde(rename = "OSType", serialize_with = "str_as_b64")]
+        os_type: &'a str,
+        #[serde(rename = "OSDistro", serialize_with = "str_as_b64")]
+        os_distro: &'a str,
+        #[serde(rename = "OSVersionMajor")]
+        os_version_major: u32,
+        #[serde(rename = "OSVersionMinor")]
+        os_version_minor: u32,
+        #[serde(rename = "OSBuild", serialize_with = "str_as_b64")]
+        os_build: &'a str,
+        #[serde(rename = "ClientPayload", serialize_with = "client_payload_b64")]
+        client_payload: &'a str,
+    }
+
+    let data = BoundClientData {
+        os_type: &os.os_type,
+        os_distro: &os.distro,
+        os_version_major: os.version_major,
+        os_version_minor: os.version_minor,
+        os_build: &os.build,
+        client_payload,
+    };
+    let json = serde_json::to_vec(&data)
+        .map_err(|error| io::Error::other(format!("boundClientData serialization: {error}")))?;
+    Ok(base64_url_encode(&json))
+}
 
 /// A single PCR index/digest pair.
 #[derive(Debug, Clone, Serialize)]
@@ -374,6 +420,36 @@ impl GuestAttestationParameters {
     pub fn to_json_string(&self) -> io::Result<String> {
         serde_json::to_string(self)
             .map_err(|e| io::Error::other(format!("attestation params serialization: {e}")))
+    }
+
+    /// Serialize a bound request without repeating its six client-data fields at the top level.
+    pub(crate) fn to_json_string_with_bound_client_data(
+        &self,
+        bound_client_data: &str,
+    ) -> io::Result<String> {
+        #[derive(Serialize)]
+        struct BoundRequest<'a> {
+            #[serde(rename = "AttestationProtocolVersion")]
+            protocol_version: &'a str,
+            #[serde(rename = "boundClientData")]
+            bound_client_data: &'a str,
+            #[serde(rename = "TcgLogs", serialize_with = "as_b64")]
+            tcg_logs: &'a [u8],
+            #[serde(rename = "TpmInfo")]
+            tpm_info: &'a TpmInfo,
+            #[serde(rename = "IsolationInfo")]
+            isolation: &'a IsolationInfo,
+        }
+
+        let request = BoundRequest {
+            protocol_version: &self.protocol_version,
+            bound_client_data,
+            tcg_logs: &self.tcg_logs,
+            tpm_info: &self.tpm_info,
+            isolation: &self.isolation,
+        };
+        serde_json::to_string(&request)
+            .map_err(|error| io::Error::other(format!("attestation params serialization: {error}")))
     }
 }
 
@@ -520,12 +596,31 @@ pub fn tee_only_attest_platform(
     force_override: Option<crate::report::CvmReportType>,
     user_data: Option<&[u8]>,
 ) -> io::Result<(String, String)> {
+    tee_only_attest_platform_with_request_callback(tpm, endpoint, force_override, user_data, |_| {
+        Ok(())
+    })
+}
+
+/// Perform TEE-only attestation with access to the request before submission.
+///
+/// Calls `on_request` once with the serialized request JSON after collecting
+/// evidence and before submitting to MAA. An error from the callback aborts
+/// attestation without submitting. Otherwise, behavior is identical to
+/// [`tee_only_attest_platform`].
+pub fn tee_only_attest_platform_with_request_callback(
+    tpm: &Tpm,
+    endpoint: &str,
+    force_override: Option<crate::report::CvmReportType>,
+    user_data: Option<&[u8]>,
+    on_request: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<(String, String)> {
     let mut timer = StageTimer::new();
     tracing::info!(target: "guest_attest", endpoint, "tee-only attestation start");
     let (payload, detected_type) = build_tee_only_payload(tpm, user_data)?;
     timer.mark("build_payload");
     let eff_type = force_override.unwrap_or(detected_type);
     tracing::info!(target: "guest_attest", detected = ?detected_type, effective = ?eff_type, payload_len = payload.len(), "tee-only payload built");
+    on_request(&payload)?;
     let token = submit_tee_only(&payload, endpoint, eff_type)?;
     Ok((token, payload))
 }
@@ -1035,6 +1130,54 @@ mod tests {
 
     // GuestAttestationParameters
     #[test]
+    fn bound_client_data_preserves_field_encodings() {
+        let os = OsInfo {
+            os_type: "Linux".into(),
+            distro: "Ubuntu".into(),
+            version_major: 22,
+            version_minor: 4,
+            build: "123".into(),
+            pcr_list: vec![0],
+        };
+        let encoded = build_bound_client_data(
+            &os,
+            r#"{"message":"hello","count":42,"flag":true,"object":{"x":1}}"#,
+        )
+        .unwrap();
+        assert!(!encoded.contains(['=', '+', '/']));
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&encoded)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "OSType": "TGludXg=",
+                "OSDistro": "VWJ1bnR1",
+                "OSVersionMajor": 22,
+                "OSVersionMinor": 4,
+                "OSBuild": "MTIz",
+                "ClientPayload": {
+                    "message": "aGVsbG8=",
+                    "count": "NDI=",
+                    "flag": "dHJ1ZQ==",
+                    "object": "eyJ4IjoxfQ=="
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn bound_client_data_rejects_invalid_client_payload() {
+        let os = OsInfo::detect().unwrap();
+        for payload in ["not json", "[]", "null", r#""text""#] {
+            let error = build_bound_client_data(&os, payload).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("ClientPayload"), "{error}");
+        }
+    }
+
+    #[test]
     fn guest_attestation_parameters_to_json() {
         let params = GuestAttestationParameters {
             protocol_version: "2.0".into(),
@@ -1067,6 +1210,33 @@ mod tests {
         assert_eq!(v["AttestationProtocolVersion"], "2.0");
         assert!(v["TcgLogs"].is_string());
         assert!(v["ClientPayload"].is_object());
+
+        let os = OsInfo {
+            os_type: params.os_type.clone(),
+            distro: params.os_distro.clone(),
+            version_major: params.os_version_major,
+            version_minor: params.os_version_minor,
+            build: params.os_build.clone(),
+            pcr_list: vec![0],
+        };
+        let encoded = build_bound_client_data(&os, &params.client_payload).unwrap();
+        let bound_json = params
+            .to_json_string_with_bound_client_data(&encoded)
+            .unwrap();
+        let bound: serde_json::Value = serde_json::from_str(&bound_json).unwrap();
+        let mut expected = v.clone();
+        for field in [
+            "OSType",
+            "OSDistro",
+            "OSVersionMajor",
+            "OSVersionMinor",
+            "OSBuild",
+            "ClientPayload",
+        ] {
+            expected.as_object_mut().unwrap().remove(field);
+        }
+        expected["boundClientData"] = serde_json::Value::String(encoded);
+        assert_eq!(bound, expected);
     }
 
     #[test]
@@ -1200,6 +1370,81 @@ mod tests {
     #[cfg(vtpm_tests)]
     fn dummy_tpm_for_parse_token() -> crate::tpm::device::Tpm {
         azure_tpm_testkit::reference_tpm().expect("reference TPM for parse_token tests")
+    }
+
+    #[cfg(vtpm_tests)]
+    fn fake_build_request_payload(
+        _tpm: &Tpm,
+        _user_data: Option<&[u8]>,
+    ) -> io::Result<(String, crate::report::CvmReportType)> {
+        Ok((
+            r#"{"quote":"fixture","runtimeData":{"data":"","dataType":"JSON"}}"#.to_string(),
+            crate::report::CvmReportType::TdxVmReport,
+        ))
+    }
+
+    #[cfg(vtpm_tests)]
+    fn fake_tee_request_provider_rejection(
+        payload: &str,
+        _endpoint: &str,
+        report_type: crate::report::CvmReportType,
+    ) -> io::Result<String> {
+        assert_eq!(report_type, crate::report::CvmReportType::SnpVmReport);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(payload).unwrap()["quote"],
+            "fixture"
+        );
+        Err(io::Error::other("simulated provider rejection"))
+    }
+
+    #[cfg(vtpm_tests)]
+    #[test]
+    fn vtpm_tee_request_callback_runs_before_submission() {
+        use injectorpp::interface::injector::*;
+        let mut injector = InjectorPP::new();
+        unsafe {
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(build_tee_only_payload))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
+                    fake_build_request_payload
+                ));
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(submit_tee_only))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
+                    fake_tee_request_provider_rejection
+                ));
+        }
+        let tpm = azure_tpm_testkit::reference_tpm().expect("reference TPM");
+        let override_type = Some(crate::report::CvmReportType::SnpVmReport);
+        let mut captured = String::new();
+        let error = tee_only_attest_platform_with_request_callback(
+            &tpm,
+            "https://example.invalid",
+            override_type,
+            None,
+            |request| {
+                captured = request.to_string();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("simulated provider rejection"));
+        assert_eq!(captured, fake_build_request_payload(&tpm, None).unwrap().0);
+
+        let error = tee_only_attest_platform_with_request_callback(
+            &tpm,
+            "https://example.invalid",
+            override_type,
+            None,
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "save failed",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[cfg(vtpm_tests)]
