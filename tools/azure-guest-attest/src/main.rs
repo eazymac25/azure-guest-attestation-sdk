@@ -18,6 +18,7 @@ use anyhow::bail;
 use anyhow::Context;
 
 // Import functions from their module paths (root no longer re-exports many helpers)
+use azure_guest_attestation_sdk::client::GuestAttestationFormat;
 use azure_guest_attestation_sdk::tee_report::td_quote::{
     parse_td_quote_with_options, pretty_td_quote, ParsedTdQuote, TdQuoteBody, TdQuoteCertification,
     TdQuoteEcdsaNestedCertification, TdQuotePckCertChain, TdQuoteSignatureMode,
@@ -202,8 +203,8 @@ enum Commands {
         #[arg(long)]
         endpoint: Option<String>,
         /// Optional user data (<=64 bytes, same format as cvm-report) bound
-        /// into the TEE report via the runtime claims. Unlike --client-payload
-        /// this IS covered by the hardware signature.
+        /// into the TEE report via the runtime claims. This is separate from
+        /// --bind-client-data, which binds ClientPayload to the TPM quote.
         #[arg(long = "user-data", value_name = "DATA", default_value = "")]
         user_data: String,
         /// Require returned runtime claims to match --user-data (does not verify JWT signatures)
@@ -212,12 +213,19 @@ enum Commands {
         /// Optional JSON object of key-value pairs to embed (values base64 encoded) in ClientPayload
         #[arg(long, value_name = "JSON", default_value = "{}")]
         client_payload: String,
+        /// Experimental: move OS metadata and ClientPayload into boundClientData
+        /// and bind its SHA-384 digest to the signed TPM quote
+        #[arg(long)]
+        bind_client_data: bool,
         /// Decode returned JWT (if it looks like one) and pretty print header/payload JSON
         #[arg(long)]
         decode: bool,
         /// Include original request JSON
         #[arg(long)]
         show_request: bool,
+        /// Save readable request JSON before submission (overwrites PATH)
+        #[arg(long, value_name = "PATH")]
+        save_request: Option<PathBuf>,
         /// PCR indices to include in the quote (comma-separated or repeated)
         #[arg(long = "pcr-index", value_name = "INDEX", value_delimiter = ',')]
         pcr_index: Vec<u32>,
@@ -250,6 +258,9 @@ enum Commands {
         /// Show raw JSON request payload sent to MAA
         #[arg(long)]
         show_request: bool,
+        /// Save readable request JSON before submission (overwrites PATH)
+        #[arg(long, value_name = "PATH")]
+        save_request: Option<PathBuf>,
         /// Emit a machine-readable JSON result (pass/fail, endpoint, token,
         /// claims). Exit code is non-zero when attestation fails.
         #[arg(long)]
@@ -347,6 +358,23 @@ fn write_tee_report(
             CvmReportType::TvmReport | CvmReportType::Invalid => unreachable!(),
         };
         writeln!(writer, "{display}")?;
+    }
+    Ok(())
+}
+
+fn save_attestation_request(request: &str, path: Option<&Path>) -> io::Result<()> {
+    if let Some(path) = path {
+        let request: serde_json::Value = serde_json::from_str(request)?;
+        let bytes = serde_json::to_vec_pretty(&request)?;
+        std::fs::write(path, bytes).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "saving attestation request to '{}': {error}",
+                    path.display()
+                ),
+            )
+        })?;
     }
     Ok(())
 }
@@ -1110,8 +1138,10 @@ fn main() -> anyhow::Result<()> {
             user_data,
             verify_user_data,
             client_payload,
+            bind_client_data,
             decode,
             show_request,
+            save_request,
             pcr_index,
             json,
         } => {
@@ -1175,7 +1205,14 @@ fn main() -> anyhow::Result<()> {
                     Some(ud)
                 },
             };
-            let result = client.attest_guest(prov, Some(&opts))?;
+            let format = if bind_client_data {
+                GuestAttestationFormat::BoundClientData
+            } else {
+                GuestAttestationFormat::Legacy
+            };
+            let result = client.attest_guest_with_format(prov, Some(&opts), format, |request| {
+                save_attestation_request(request, save_request.as_deref())
+            })?;
 
             // Only decrypt and parse claims for output or user-data verification.
             // `attest_guest` may already return a decrypted JWT; if not, try an
@@ -1268,6 +1305,7 @@ fn main() -> anyhow::Result<()> {
             force_snp,
             force_tdx,
             show_request,
+            save_request,
             json,
         } => {
             let tpm = Tpm::open().map_err(|e| anyhow::anyhow!("Failed to open TPM: {e}"))?;
@@ -1308,11 +1346,12 @@ fn main() -> anyhow::Result<()> {
                 },
             };
             let (token_or_body, payload) =
-                azure_guest_attestation_sdk::guest_attest::tee_only_attest_platform(
+                azure_guest_attestation_sdk::guest_attest::tee_only_attest_platform_with_request_callback(
                     &tpm,
                     &endpoint,
                     override_type,
                     ud_slice,
+                    |request| save_attestation_request(request, save_request.as_deref()),
                 )?;
             let claims = jwt_payload_value(&token_or_body);
             // A successful platform attestation yields a JWT we can parse.
@@ -2037,6 +2076,117 @@ mod tests {
     use core::mem::size_of;
     use serde_json::json;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct RequestFile(PathBuf);
+
+    impl RequestFile {
+        fn new() -> Self {
+            static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "azure-guest-attest-request-{}-{}.json",
+                std::process::id(),
+                NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+            ));
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for RequestFile {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn guest_bound_client_data_is_opt_in() {
+        for (args, expected) in [
+            (&[][..], false),
+            (
+                &[
+                    "--bind-client-data",
+                    "--save-request",
+                    "request.json",
+                    "--show-request",
+                    "--json",
+                ][..],
+                true,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(
+                ["tool", "guest-attest"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Commands::GuestAttest {
+                bind_client_data, ..
+            } = cli.command
+            else {
+                panic!("expected guest-attest");
+            };
+            assert_eq!(bind_client_data, expected);
+        }
+        assert!(Cli::try_parse_from(["tool", "tee-attest", "--bind-client-data"]).is_err());
+    }
+
+    #[test]
+    fn save_request_preserves_guest_and_tee_payloads_as_readable_json() {
+        let destination = RequestFile::new();
+        for request in [
+            json!({
+                "IsolationInfo": {"Type": "TrustedLaunch"},
+                "TpmInfo": {"PcrSet": [0, 1]},
+                "ClientPayload": {}
+            }),
+            json!({"report": "c25w", "runtimeData": {"data": "", "dataType": "JSON"}}),
+            json!({"quote": "dGR4", "runtimeData": {"data": "e30", "dataType": "JSON"}}),
+        ] {
+            save_attestation_request(&request.to_string(), Some(&destination.0)).unwrap();
+            let saved = std::fs::read_to_string(&destination.0).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+                request
+            );
+            assert_eq!(saved, serde_json::to_string_pretty(&request).unwrap());
+        }
+    }
+
+    #[test]
+    fn save_request_reports_destination_on_write_failure() {
+        let parent_file = RequestFile::new();
+        let destination = parent_file.0.join("request.json");
+        let error = save_attestation_request("{}", Some(&destination)).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(&destination.display().to_string()));
+    }
+
+    #[test]
+    fn attestation_commands_accept_save_request_with_other_output_options() {
+        for command in ["guest-attest", "tee-attest"] {
+            let parsed = Cli::try_parse_from([
+                "tool",
+                command,
+                "--save-request",
+                "request.json",
+                "--show-request",
+                "--json",
+                "--out",
+                "result.json",
+            ]);
+            assert!(parsed.is_ok(), "{command}: {parsed:?}");
+            assert!(
+                Cli::try_parse_from(["tool", command, "--save-request"]).is_err(),
+                "{command} must require a destination"
+            );
+        }
+    }
 
     #[test]
     fn guest_user_data_verification_requires_explicit_input() {

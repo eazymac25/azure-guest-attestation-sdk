@@ -72,6 +72,20 @@ impl Provider {
     }
 }
 
+/// Wire format for guest-attestation requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GuestAttestationFormat {
+    /// Existing format with OS metadata and `ClientPayload` at the top level.
+    #[default]
+    Legacy,
+    /// Experimental format with those fields in base64url-encoded `boundClientData`.
+    ///
+    /// Its encoded string is hashed with SHA-384, and the raw 48-byte digest
+    /// becomes the TPM quote's signed `extraData`. The receiving service must
+    /// support this format and validate the binding.
+    BoundClientData,
+}
+
 /// Type of device to collect evidence from.
 ///
 /// Currently only TPM is supported; additional device types (e.g. vTPM,
@@ -143,9 +157,11 @@ pub struct AttestOptions {
     /// Client-supplied key/value payload to include in the attestation request.
     /// Each value will be base64-encoded in the outgoing JSON.
     ///
-    /// This is transport-level metadata: it is **not** bound to the TEE report.
+    /// This is transport-level metadata by default. The opt-in
+    /// [`GuestAttestationFormat::BoundClientData`] format binds it to the TPM
+    /// quote, but it is **not** bound to the TEE report.
     /// Use [`user_data`](Self::user_data) for data that must be covered by the
-    /// hardware signature.
+    /// TEE hardware signature.
     pub client_payload: Option<String>,
     /// PCR indices to include in the quote.
     ///
@@ -360,7 +376,7 @@ impl AttestationClient {
     ) -> crate::error::Result<DeviceEvidence> {
         let opts = options.cloned().unwrap_or_default();
         match opts.device_type {
-            DeviceType::Tpm => self.get_tpm_evidence(opts.pcr_selection.as_deref()),
+            DeviceType::Tpm => self.get_tpm_evidence(opts.pcr_selection.as_deref(), &[]),
         }
     }
 
@@ -368,6 +384,7 @@ impl AttestationClient {
     fn get_tpm_evidence(
         &self,
         pcr_selection: Option<&[u32]>,
+        qualifying_data: &[u8],
     ) -> crate::error::Result<DeviceEvidence> {
         let pcrs = match pcr_selection {
             Some(p) => p.to_vec(),
@@ -378,7 +395,11 @@ impl AttestationClient {
 
         let ak_cert = attestation::get_ak_cert(&self.tpm)?;
         let ak_pub = attestation::get_ak_pub(&self.tpm)?;
-        let (quote, sig) = attestation::get_pcr_quote(&self.tpm, &pcrs)?;
+        let (quote, sig) = if qualifying_data.is_empty() {
+            attestation::get_pcr_quote(&self.tpm, &pcrs)?
+        } else {
+            attestation::get_pcr_quote_with_qualifying_data(&self.tpm, &pcrs, qualifying_data)?
+        };
         let pcr_values = attestation::get_pcr_values(&self.tpm, &pcrs)?;
         let ek = attestation::get_ephemeral_key(&self.tpm, &pcrs)?;
 
@@ -469,7 +490,25 @@ impl AttestationClient {
         endorsement: Option<&Endorsement>,
         options: Option<&AttestOptions>,
     ) -> crate::error::Result<AttestationReport> {
-        let os = OsInfo::detect()?;
+        self.create_attestation_report_with_os(
+            device_evidence,
+            cvm_evidence,
+            endorsement,
+            options,
+            OsInfo::detect()?,
+            None,
+        )
+    }
+
+    fn create_attestation_report_with_os(
+        &self,
+        device_evidence: &DeviceEvidence,
+        cvm_evidence: Option<&CvmEvidence>,
+        endorsement: Option<&Endorsement>,
+        options: Option<&AttestOptions>,
+        os: OsInfo,
+        bound_client_data: Option<&str>,
+    ) -> crate::error::Result<AttestationReport> {
         let tcg_logs = guest_attest::collect_tcg_logs(&os);
         let client_payload = options
             .and_then(|o| o.client_payload.as_deref())
@@ -490,7 +529,10 @@ impl AttestationClient {
             isolation,
         };
 
-        let json = params.to_json_string()?;
+        let json = match bound_client_data {
+            Some(data) => params.to_json_string_with_bound_client_data(data)?,
+            None => params.to_json_string()?,
+        };
 
         Ok(AttestationReport {
             json,
@@ -540,11 +582,61 @@ impl AttestationClient {
         provider: Provider,
         options: Option<&AttestOptions>,
     ) -> crate::error::Result<AttestResult> {
+        self.attest_guest_with_request_callback(provider, options, |_| Ok(()))
+    }
+
+    /// Perform guest attestation with access to the request before submission.
+    ///
+    /// Calls `on_request` once with the serialized, unencoded request JSON,
+    /// after collecting evidence and before submitting to the provider.
+    /// An error from the callback aborts attestation without submitting.
+    /// Otherwise, behavior is identical to [`attest_guest`](Self::attest_guest).
+    pub fn attest_guest_with_request_callback(
+        &self,
+        provider: Provider,
+        options: Option<&AttestOptions>,
+        on_request: impl FnOnce(&str) -> std::io::Result<()>,
+    ) -> crate::error::Result<AttestResult> {
+        self.attest_guest_with_format(
+            provider,
+            options,
+            GuestAttestationFormat::Legacy,
+            on_request,
+        )
+    }
+
+    /// Perform guest attestation using an explicitly selected wire format.
+    ///
+    /// `on_request` runs once before submission and can abort by returning an
+    /// error, as in [`attest_guest_with_request_callback`](Self::attest_guest_with_request_callback).
+    /// [`GuestAttestationFormat::BoundClientData`] preserves the existing field
+    /// encodings, serializes the six client-data fields once, and binds SHA-384
+    /// of that exact unpadded base64url string into the TPM quote's `extraData`.
+    /// It rejects malformed or non-object `ClientPayload` JSON.
+    pub fn attest_guest_with_format(
+        &self,
+        provider: Provider,
+        options: Option<&AttestOptions>,
+        format: GuestAttestationFormat,
+        on_request: impl FnOnce(&str) -> std::io::Result<()>,
+    ) -> crate::error::Result<AttestResult> {
         let mut timer = guest_attest::StageTimer::new();
 
         // 1. Resolve PCR selection (explicit > OS default)
         let pcr_selection = options.and_then(|o| o.pcr_selection.clone());
         timer.mark("resolve_pcrs");
+
+        let bound_data = match format {
+            GuestAttestationFormat::Legacy => None,
+            GuestAttestationFormat::BoundClientData => {
+                let os = OsInfo::detect()?;
+                let client_payload = options
+                    .and_then(|options| options.client_payload.as_deref())
+                    .unwrap_or("");
+                let encoded = guest_attest::build_bound_client_data(&os, client_payload)?;
+                Some((os, encoded))
+            }
+        };
 
         // 2. Try to collect CVM (TEE) evidence.
         //    TrustedLaunch VMs don't have a CVM report NV index, so
@@ -577,13 +669,34 @@ impl AttestationClient {
             device_type: DeviceType::Tpm,
             pcr_selection,
         };
-        let device_evidence = self.get_device_evidence(Some(&dev_opts))?;
+        let device_evidence = match &bound_data {
+            Some((_, encoded)) => self.get_tpm_evidence(
+                dev_opts.pcr_selection.as_deref(),
+                &crate::crypto::sha384(encoded.as_bytes()),
+            )?,
+            None => self.get_device_evidence(Some(&dev_opts))?,
+        };
         timer.mark("device_evidence");
 
         // 4. Build the attestation report (request JSON)
-        let report =
-            self.create_attestation_report(&device_evidence, cvm_evidence.as_ref(), None, options)?;
+        let report = match bound_data {
+            Some((os, encoded)) => self.create_attestation_report_with_os(
+                &device_evidence,
+                cvm_evidence.as_ref(),
+                None,
+                options,
+                os,
+                Some(&encoded),
+            )?,
+            None => self.create_attestation_report(
+                &device_evidence,
+                cvm_evidence.as_ref(),
+                None,
+                options,
+            )?,
+        };
         timer.mark("build_report");
+        on_request(&report.json)?;
 
         // 5. Base64url encode and submit to provider
         let encoded = guest_attest::base64_url_encode(report.json.as_bytes());
@@ -810,6 +923,205 @@ fn build_isolation_info(
 mod tests {
     use super::*;
     use std::io;
+
+    #[cfg(vtpm_tests)]
+    fn fake_guest_request_ak_cert(_tpm: &Tpm) -> io::Result<Vec<u8>> {
+        Ok(b"fixture-ak-cert".to_vec())
+    }
+
+    #[cfg(vtpm_tests)]
+    #[test]
+    fn vtpm_guest_request_callback_matches_submitted_request() {
+        use base64::Engine;
+        use injectorpp::interface::injector::*;
+        let mut injector = InjectorPP::new();
+        unsafe {
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(attestation::get_ak_cert))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
+                    fake_guest_request_ak_cert
+                ));
+        }
+        let tpm = azure_tpm_testkit::reference_tpm().expect("reference TPM");
+        let client = AttestationClient::from_tpm(tpm);
+        let options = AttestOptions {
+            pcr_selection: Some(vec![0, 1]),
+            ..Default::default()
+        };
+        let mut captured = String::new();
+        let result = client
+            .attest_guest_with_request_callback(Provider::Loopback, Some(&options), |request| {
+                captured = request.to_string();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(captured, result.request_json);
+        assert_eq!(
+            guest_attest::base64_url_encode(captured.as_bytes()),
+            result.encoded_request
+        );
+        let request: serde_json::Value = serde_json::from_str(&captured).unwrap();
+        assert_eq!(request["IsolationInfo"]["Type"], "TrustedLaunch");
+        assert!(request.get("boundClientData").is_none());
+        let quote = base64::engine::general_purpose::STANDARD
+            .decode(request["TpmInfo"]["PcrQuote"].as_str().unwrap())
+            .unwrap();
+        assert!(crate::tpm::types::parse_quote_attestation(&quote)
+            .unwrap()
+            .extra_data
+            .is_empty());
+        assert!(result.token.is_some());
+    }
+
+    #[cfg(vtpm_tests)]
+    #[test]
+    fn vtpm_bound_client_data_matches_signed_quote() {
+        use crate::tpm::types::{parse_quote_attestation, TpmtSignature, ALG_SHA256};
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        use injectorpp::interface::injector::*;
+        use sha2::{Digest, Sha256, Sha384};
+
+        let mut injector = InjectorPP::new();
+        unsafe {
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(attestation::get_ak_cert))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
+                    fake_guest_request_ak_cert
+                ));
+        }
+        let tpm = azure_tpm_testkit::reference_tpm().expect("reference TPM");
+        let client = AttestationClient::from_tpm(tpm);
+        let options = AttestOptions {
+            pcr_selection: Some(vec![0, 1]),
+            client_payload: Some(r#"{"nonce":"hello"}"#.into()),
+            ..Default::default()
+        };
+        let mut captured = String::new();
+        let result = client
+            .attest_guest_with_format(
+                Provider::Loopback,
+                Some(&options),
+                GuestAttestationFormat::BoundClientData,
+                |request| {
+                    captured = request.to_string();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(captured, result.request_json);
+        let request: serde_json::Value = serde_json::from_str(&captured).unwrap();
+        let encoded = request["boundClientData"].as_str().unwrap();
+        let decoded = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+        let client_data: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        for field in [
+            "OSType",
+            "OSDistro",
+            "OSVersionMajor",
+            "OSVersionMinor",
+            "OSBuild",
+            "ClientPayload",
+        ] {
+            assert!(request.get(field).is_none(), "{field} remains at top level");
+            assert!(client_data.get(field).is_some(), "{field} was not moved");
+        }
+        assert_eq!(client_data.as_object().unwrap().len(), 6);
+        assert_eq!(client_data["ClientPayload"]["nonce"], "aGVsbG8=");
+        let quote = STANDARD
+            .decode(request["TpmInfo"]["PcrQuote"].as_str().unwrap())
+            .unwrap();
+        let parsed = parse_quote_attestation(&quote).unwrap();
+        assert_eq!(
+            parsed.extra_data,
+            Sha384::digest(encoded.as_bytes()).to_vec()
+        );
+        assert_eq!(parsed.extra_data.len(), 48);
+        assert_ne!(parsed.extra_data, Sha384::digest(&decoded).to_vec());
+        assert_ne!(
+            parsed.extra_data,
+            Sha384::digest(format!("{encoded}A").as_bytes()).to_vec()
+        );
+        let signature = TpmtSignature::Rsassa {
+            hash_alg: ALG_SHA256,
+            sig: STANDARD
+                .decode(request["TpmInfo"]["PcrSignature"].as_str().unwrap())
+                .unwrap(),
+        };
+        client
+            .tpm()
+            .verify_signature(
+                attestation::AK_PERSISTENT_HANDLE,
+                &Sha256::digest(&quote),
+                &signature,
+            )
+            .unwrap();
+    }
+
+    #[cfg(vtpm_tests)]
+    fn fake_guest_request_provider_rejection(
+        _self: &MaaProvider,
+        _encoded_request: &str,
+    ) -> io::Result<Option<String>> {
+        Err(io::Error::other("simulated provider rejection"))
+    }
+
+    #[cfg(vtpm_tests)]
+    #[test]
+    fn vtpm_guest_request_callback_runs_before_provider_failure() {
+        use crate::guest_attest::AttestationProvider;
+        use injectorpp::interface::injector::*;
+        let mut injector = InjectorPP::new();
+        unsafe {
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(attestation::get_ak_cert))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
+                    fake_guest_request_ak_cert
+                ));
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(MaaProvider::attest_guest))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
+                    fake_guest_request_provider_rejection
+                ));
+        }
+        let tpm = azure_tpm_testkit::reference_tpm().expect("reference TPM");
+        let client = AttestationClient::from_tpm(tpm);
+        let options = AttestOptions {
+            pcr_selection: Some(vec![0, 1]),
+            ..Default::default()
+        };
+        let mut calls = 0;
+        let error = client
+            .attest_guest_with_request_callback(
+                Provider::maa("https://example.invalid"),
+                Some(&options),
+                |request| {
+                    let request: serde_json::Value = serde_json::from_str(request)?;
+                    assert_eq!(request["IsolationInfo"]["Type"], "TrustedLaunch");
+                    calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("simulated provider rejection"));
+        assert_eq!(calls, 1);
+
+        let error = client
+            .attest_guest_with_request_callback(
+                Provider::maa("https://example.invalid"),
+                Some(&options),
+                |_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "save failed",
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, SdkError::Io(ref error) if error.kind() == io::ErrorKind::PermissionDenied),
+            "{error}"
+        );
+    }
 
     #[test]
     fn provider_maa_shorthand() {

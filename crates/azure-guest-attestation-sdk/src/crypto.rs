@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! AES-GCM backend for decrypting the MAA guest-attestation token envelope.
+//! Cryptographic backends for guest-attestation data and token envelopes.
 //!
 //! The MAA "Transport Key" flow returns the attestation JWT encrypted under an
 //! AES-GCM inner key (itself RSA-unwrapped by the TPM ephemeral key). Decrypting
@@ -20,6 +20,18 @@
 //! with either backend. At least one backend must be selected.
 
 use std::io;
+
+pub(crate) fn sha384(data: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "symcrypt")]
+    {
+        symcrypt::hash::sha384(data).to_vec()
+    }
+    #[cfg(not(feature = "symcrypt"))]
+    {
+        use sha2::{Digest, Sha384};
+        Sha384::digest(data).to_vec()
+    }
+}
 
 pub(crate) fn http_client_builder() -> reqwest::blocking::ClientBuilder {
     let builder = reqwest::blocking::Client::builder();

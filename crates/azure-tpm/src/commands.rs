@@ -110,6 +110,54 @@ pub trait TpmCommandExt: RawTpm {
     ) -> io::Result<LoadedObject>;
     /// Generate a TPM2_Quote over the specified PCRs using the given signing key.
     fn quote_with_key(&self, key_handle: u32, pcrs: &[u32]) -> io::Result<(Vec<u8>, Vec<u8>)>;
+    /// Generate a PCR quote with up to 64 bytes of caller-supplied qualifying data.
+    ///
+    /// The bytes become `TPMS_ATTEST.extraData` and are covered by the quote
+    /// signature. PCR selection and the signing scheme remain SHA-256.
+    fn quote_with_key_and_qualifying_data(
+        &self,
+        key_handle: u32,
+        pcrs: &[u32],
+        qualifying_data: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        if qualifying_data.len() > 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "qualifying_data too large (max 64 bytes)",
+            ));
+        }
+        for &p in pcrs {
+            if p > 23 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "PCR index out of range (0-23)",
+                ));
+            }
+        }
+        let parameters = QuoteCommandParameters {
+            qualifying_data: Tpm2bBytes(qualifying_data.to_vec()),
+            scheme: TpmtSigScheme::Rsassa(ALG_SHA256),
+            pcr_selection: PcrSelectionList::from_pcrs(pcrs),
+        };
+        let cmd_body = QuoteCommand::new(key_handle, parameters);
+        let handles = cmd_body.handle_values();
+        let cmd = build_command_pw_sessions(TpmCommandCode::Quote, &handles, &[&[]], |b| {
+            cmd_body.parameters.marshal(b);
+        });
+        let resp = self.transmit_raw(&cmd)?;
+        parse_tpm_rc_with_cmd(&resp, TpmCommandCode::Quote)?;
+        let parsed = QuoteResponse::from_bytes(&resp)?;
+        let params = parsed.parameters;
+        let signature = if let TpmtSignature::Rsassa { sig, .. } = params.signature {
+            sig
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid signature for TPM2_Quote",
+            ));
+        };
+        Ok((params.attest, signature))
+    }
     /// Certify an object with a signing key. Returns (attestation, signature).
     fn certify_with_key(
         &self,
@@ -414,40 +462,7 @@ impl<T: RawTpm> TpmCommandExt for T {
     }
 
     fn quote_with_key(&self, key_handle: u32, pcrs: &[u32]) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        // Validate PCR indices
-        for &p in pcrs {
-            if p > 23 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "PCR index out of range (0-23)",
-                ));
-            }
-        }
-        let pcr_selection = PcrSelectionList::from_pcrs(pcrs);
-        let parameters = QuoteCommandParameters {
-            qualifying_data: Tpm2bBytes(Vec::new()),
-            scheme: TpmtSigScheme::Rsassa(ALG_SHA256),
-            pcr_selection,
-        };
-        let cmd_body = QuoteCommand::new(key_handle, parameters);
-        let handles = cmd_body.handle_values();
-        let cmd = build_command_pw_sessions(TpmCommandCode::Quote, &handles, &[&[]], |b| {
-            cmd_body.parameters.marshal(b);
-        });
-        let resp = self.transmit_raw(&cmd)?;
-        parse_tpm_rc_with_cmd(&resp, TpmCommandCode::Quote)?;
-        let parsed = QuoteResponse::from_bytes(&resp)?;
-        let params = parsed.parameters;
-        let signature = if let TpmtSignature::Rsassa { sig, .. } = params.signature {
-            sig
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid signature for TPM2_Quote",
-            ));
-        };
-
-        Ok((params.attest, signature))
+        self.quote_with_key_and_qualifying_data(key_handle, pcrs, &[])
     }
 
     fn certify_with_key(
@@ -1931,6 +1946,15 @@ mod validation_tests {
         let tpm = PanicTpm;
         let err = tpm.quote_with_key(0x8100_0003, &[0, 1, 100]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn quote_with_key_rejects_qualifying_data_over_64() {
+        let error = PanicTpm
+            .quote_with_key_and_qualifying_data(0x8100_0003, &[0], &[0; 65])
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("64"));
     }
 
     // ── read_pcrs_for_alg: validation ───────────────────────────────
