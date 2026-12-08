@@ -350,7 +350,7 @@ Commands:
    * For TDX: fetches a TD quote via IMDS.
    * Output defaults to hex; `--base64` switches to standard base64.
 
-* `azure-guest-attest guest-attest [--provider loopback|maa] [--endpoint <MAA_URL>] [--user-data <DATA>] [--verify-user-data] [--bind-client-data] [--decode] [--show-request] [--save-request <PATH>]`
+* `azure-guest-attest guest-attest [--provider loopback|maa] [--endpoint <MAA_URL>] [--user-data <DATA>] [--verify-user-data] [--client-payload <JSON> | --runtime-data <JSON>] [--runtime-data-hash sha256|sha384] [--decode] [--show-request] [--save-request <PATH>]`
    * Collects TPM + TEE evidence, builds a GuestAttestationParameters JSON payload, base64url encodes it and submits to the selected provider.
    * Providers:
       * `loopback` (default): Returns an echo token embedding the request (testing only).
@@ -361,25 +361,39 @@ Commands:
      the value is covered by the hardware signature.
       * This differs from `--client-payload`, which is transport-level metadata by
         default and is **not** bound to the TEE report. Use `--user-data` for a
-        TEE-bound nonce, or `--bind-client-data` to bind client data to the TPM quote.
-   * `--bind-client-data` enables an **experimental, opt-in** request format:
+        TEE-bound nonce, or `--runtime-data` to bind client data to the TPM quote.
+   * `--runtime-data <JSON>` enables an **experimental, opt-in** request format:
       * `OSType`, `OSDistro`, `OSVersionMajor`, `OSVersionMinor`, `OSBuild`, and
-        `ClientPayload` move out of the top level into one compact JSON object.
-        Their existing wire encodings are preserved, including base64 OS strings
-        and individual `ClientPayload` values.
+        `ClientPayload` are omitted from the top level. Detected OS metadata is
+        placed in `OsInfo` with `Type`, `Distro`, `VersionMajor`, `VersionMinor`,
+        and `Build` fields. Caller fields such as `nonce` sit alongside `OsInfo`,
+        without a `ClientPayload` wrapper. Strings and other JSON values are
+        preserved as-is, with no individual base64 encoding.
+      * `ArmID` is fetched from IMDS unless the caller supplies a non-empty
+        `ArmID` string. If IMDS cannot supply it, a warning is logged and `ArmID`
+        is omitted. Caller-supplied `OsInfo` is rejected.
       * That object is base64url-encoded without padding and sent as the top-level
-        `boundClientData` string. Its exact UTF-8 bytes are hashed with SHA-384.
-        The raw 48-byte digest is passed as `TPM2_Quote.qualifyingData`, becoming
-        the signed `TPMS_ATTEST.extraData` field in `TpmInfo.PcrQuote`.
+        `RuntimeData` string. Its exact encoded UTF-8 bytes are hashed with
+        SHA-384 by default. `--runtime-data-hash sha256|sha384` selects the
+        SHA-2 algorithm and requires `--runtime-data`. The raw 32- or 48-byte
+        digest is passed as `TPM2_Quote.qualifyingData`, becoming the
+        signed `TPMS_ATTEST.extraData` field in `TpmInfo.PcrQuote`.
       * PCR selection and the quote's RSASSA/SHA-256 signing scheme are unchanged.
         This binds client data to the TPM quote, not the TEE report.
-      * `--client-payload` must contain a JSON object; malformed or non-object
-        JSON is rejected in this mode.
+      * `--runtime-data` must contain a JSON object and is mutually exclusive
+        with legacy `--client-payload`. Malformed or non-object JSON is rejected.
       * Requires a receiving service that supports this schema and validates the
-        quote signature and `boundClientData` digest. Existing defaults are
-        unchanged. This option is not available for TPM-free `tee-attest`.
+        quote signature and `RuntimeData` digest using the selected algorithm.
+        Without `--runtime-data`, the legacy top-level OS metadata and
+        `ClientPayload` format is unchanged. This option is not available for
+        TPM-free `tee-attest`. It replaces the experimental `--bind-client-data`
+        option and `boundClientData` field.
+      * SHA-512 is not supported: its 64-byte digest exceeds the qualifying-data
+        capacity of the configured reference TPM.
       * Works with `--show-request` and `--save-request`; the saved request is the
         same bound request submitted to the provider.
+      * This request's `RuntimeData` is separate from the platform's existing
+        `IsolationInfo.Evidence.RunTimeData` accompanying the TEE report.
    * `--verify-user-data` requires explicit `--user-data` and checks its parsed bytes against the returned JWT's hex-encoded runtime `user-data` claim under `x-ms-isolation-tee.x-ms-runtime` or `x-ms-runtime`.
      Exact bytes or the full 64-byte zero-padded value are accepted; missing, malformed, conflicting, or mismatched claims cause exit code 2.
      The check runs without `--decode`; with `--json`, the result includes `user_data_verified`, sets `passed` to false on failure, and includes an `error`.
@@ -411,8 +425,17 @@ azure-guest-attest guest-attest --provider maa --decode
 # Save the request before submitting (also works on TrustedLaunch VMs)
 azure-guest-attest guest-attest --provider maa --save-request .\guest-request.json
 
-# Bind OS metadata and ClientPayload to the TPM quote (test endpoint must support this format)
-azure-guest-attest guest-attest --provider maa --endpoint "https://<test-instance>.attest.azure.net" --bind-client-data --save-request .\bound-request.json
+# Generate a RuntimeData request with the default SHA-384 binding (no MAA call)
+azure-guest-attest guest-attest --provider loopback --runtime-data '{"nonce":"yooooo"}' --show-request --save-request .\runtime-request.json
+
+# Override ArmID and use SHA-256 instead
+azure-guest-attest guest-attest --provider loopback --runtime-data '{"ArmID":"/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/virtualMachines/<vm>","nonce":"yooooo"}' --runtime-data-hash sha256 --save-request .\runtime-sha256-request.json
+
+# Submit RuntimeData to a test endpoint that supports this format
+azure-guest-attest guest-attest --provider maa --endpoint "https://<test-instance>.attest.azure.net" --runtime-data '{"nonce":"yooooo"}' --save-request .\runtime-request.json
+
+# Generate the unchanged legacy format instead
+azure-guest-attest guest-attest --provider loopback --client-payload '{"nonce":"yooooo"}' --save-request .\legacy-request.json
 
 # Require the returned runtime claims to contain the supplied user data
 azure-guest-attest guest-attest --provider maa --user-data utf8:hello --verify-user-data

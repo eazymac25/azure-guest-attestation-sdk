@@ -18,7 +18,7 @@ use anyhow::bail;
 use anyhow::Context;
 
 // Import functions from their module paths (root no longer re-exports many helpers)
-use azure_guest_attestation_sdk::client::GuestAttestationFormat;
+use azure_guest_attestation_sdk::client::{GuestAttestationFormat, RuntimeDataHashAlgorithm};
 use azure_guest_attestation_sdk::tee_report::td_quote::{
     parse_td_quote_with_options, pretty_td_quote, ParsedTdQuote, TdQuoteBody, TdQuoteCertification,
     TdQuoteEcdsaNestedCertification, TdQuotePckCertChain, TdQuoteSignatureMode,
@@ -204,19 +204,28 @@ enum Commands {
         endpoint: Option<String>,
         /// Optional user data (<=64 bytes, same format as cvm-report) bound
         /// into the TEE report via the runtime claims. This is separate from
-        /// --bind-client-data, which binds ClientPayload to the TPM quote.
+        /// --runtime-data, which binds RuntimeData to the TPM quote.
         #[arg(long = "user-data", value_name = "DATA", default_value = "")]
         user_data: String,
         /// Require returned runtime claims to match --user-data (does not verify JWT signatures)
         #[arg(long, requires = "user_data")]
         verify_user_data: bool,
         /// Optional JSON object of key-value pairs to embed (values base64 encoded) in ClientPayload
-        #[arg(long, value_name = "JSON", default_value = "{}")]
-        client_payload: String,
-        /// Experimental: move OS metadata and ClientPayload into boundClientData
-        /// and bind its SHA-384 digest to the signed TPM quote
-        #[arg(long)]
-        bind_client_data: bool,
+        #[arg(long, value_name = "JSON", conflicts_with = "runtime_data")]
+        client_payload: Option<String>,
+        /// Experimental: JSON object of custom fields alongside detected OsInfo
+        /// in base64url RuntimeData, bound to the signed TPM quote.
+        /// ArmID overrides IMDS; otherwise fetched, or omitted with a warning.
+        #[arg(long, value_name = "JSON", conflicts_with = "client_payload")]
+        runtime_data: Option<String>,
+        /// Hash of encoded RuntimeData: sha256 or sha384
+        #[arg(
+            long,
+            value_name = "ALGORITHM",
+            default_value = "sha384",
+            requires = "runtime_data"
+        )]
+        runtime_data_hash: RuntimeDataHashAlgorithm,
         /// Decode returned JWT (if it looks like one) and pretty print header/payload JSON
         #[arg(long)]
         decode: bool,
@@ -1138,7 +1147,8 @@ fn main() -> anyhow::Result<()> {
             user_data,
             verify_user_data,
             client_payload,
-            bind_client_data,
+            runtime_data,
+            runtime_data_hash,
             decode,
             show_request,
             save_request,
@@ -1196,19 +1206,23 @@ fn main() -> anyhow::Result<()> {
             } else {
                 Some(validate_pcr_filter(&pcr_index)?)
             };
+            let (format, client_payload) = match runtime_data {
+                Some(data) => (
+                    GuestAttestationFormat::RuntimeData {
+                        hash_algorithm: runtime_data_hash,
+                    },
+                    Some(data),
+                ),
+                None => (GuestAttestationFormat::Legacy, client_payload),
+            };
             let opts = azure_guest_attestation_sdk::client::AttestOptions {
-                client_payload: Some(client_payload.clone()),
+                client_payload,
                 pcr_selection,
                 user_data: if ud.is_empty() && !verify_user_data {
                     None
                 } else {
                     Some(ud)
                 },
-            };
-            let format = if bind_client_data {
-                GuestAttestationFormat::BoundClientData
-            } else {
-                GuestAttestationFormat::Legacy
             };
             let result = client.attest_guest_with_format(prov, Some(&opts), format, |request| {
                 save_attestation_request(request, save_request.as_deref())
@@ -2104,18 +2118,35 @@ mod tests {
     }
 
     #[test]
-    fn guest_bound_client_data_is_opt_in() {
-        for (args, expected) in [
-            (&[][..], false),
+    fn guest_runtime_data_is_opt_in() {
+        for (args, expected, expected_hash) in [
+            (&[][..], None, RuntimeDataHashAlgorithm::Sha384),
             (
                 &[
-                    "--bind-client-data",
+                    "--runtime-data",
+                    r#"{"nonce":"yooooo"}"#,
                     "--save-request",
                     "request.json",
                     "--show-request",
                     "--json",
                 ][..],
-                true,
+                Some(r#"{"nonce":"yooooo"}"#),
+                RuntimeDataHashAlgorithm::Sha384,
+            ),
+            (
+                &["--runtime-data", "{}", "--runtime-data-hash", "sha256"][..],
+                Some("{}"),
+                RuntimeDataHashAlgorithm::Sha256,
+            ),
+            (
+                &["--runtime-data", "{}", "--runtime-data-hash", "sha384"][..],
+                Some("{}"),
+                RuntimeDataHashAlgorithm::Sha384,
+            ),
+            (
+                &["--client-payload", r#"{"legacy":true}"#][..],
+                None,
+                RuntimeDataHashAlgorithm::Sha384,
             ),
         ] {
             let cli = Cli::try_parse_from(
@@ -2125,14 +2156,43 @@ mod tests {
             )
             .unwrap();
             let Commands::GuestAttest {
-                bind_client_data, ..
+                runtime_data,
+                runtime_data_hash,
+                ..
             } = cli.command
             else {
                 panic!("expected guest-attest");
             };
-            assert_eq!(bind_client_data, expected);
+            assert_eq!(runtime_data.as_deref(), expected);
+            assert_eq!(runtime_data_hash, expected_hash);
         }
-        assert!(Cli::try_parse_from(["tool", "tee-attest", "--bind-client-data"]).is_err());
+    }
+
+    #[test]
+    fn guest_runtime_data_rejects_conflicting_or_invalid_options() {
+        for args in [
+            &["--runtime-data"][..],
+            &["--runtime-data", "{}", "--client-payload", "{}"][..],
+            &["--runtime-data-hash", "sha256"][..],
+            &["--runtime-data", "{}", "--runtime-data-hash", "sha386"][..],
+            &["--runtime-data", "{}", "--runtime-data-hash", "sha512"][..],
+            &["--runtime-data", "{}", "--runtime-data-hash", "sha1"][..],
+            &["--bind-client-data"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["tool", "guest-attest"]
+                        .into_iter()
+                        .chain(args.iter().copied())
+                )
+                .is_err(),
+                "accepted invalid options: {args:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["tool", "tee-attest", "--runtime-data", "{}"]).is_err());
+        assert!(
+            Cli::try_parse_from(["tool", "tee-attest", "--runtime-data-hash", "sha384"]).is_err()
+        );
     }
 
     #[test]

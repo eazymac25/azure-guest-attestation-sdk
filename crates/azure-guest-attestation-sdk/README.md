@@ -49,6 +49,48 @@ let result = client.attest_guest(
 println!("Token: {}", result.token.unwrap_or_default());
 ```
 
+### RuntimeData (experimental)
+
+Use `attest_guest_with_format` to replace legacy top-level OS metadata and
+`ClientPayload` with a single unpadded base64url `RuntimeData` string:
+
+```rust
+use azure_guest_attestation_sdk::{AttestationClient, AttestOptions, Provider};
+use azure_guest_attestation_sdk::client::{
+    GuestAttestationFormat, RuntimeDataHashAlgorithm,
+};
+
+let client = AttestationClient::new()?;
+let options = AttestOptions {
+    client_payload: Some(r#"{"nonce":"yooooo"}"#.into()),
+    ..Default::default()
+};
+let result = client.attest_guest_with_format(
+    Provider::Loopback,
+    Some(&options),
+    GuestAttestationFormat::RuntimeData {
+        hash_algorithm: RuntimeDataHashAlgorithm::default(),
+    },
+    |_| Ok(()),
+)?;
+```
+
+In this mode, `client_payload` supplies custom fields directly alongside the
+automatically detected `OsInfo` object (`Type`, `Distro`, `VersionMajor`,
+`VersionMinor`, `Build`), preserving JSON values without individual base64
+encoding. `OsInfo` cannot be overridden. A non-empty caller-supplied `ArmID`
+string overrides IMDS; otherwise ArmID is fetched from IMDS, or omitted with
+a warning if unavailable. Malformed or non-object caller JSON is rejected.
+
+The exact encoded `RuntimeData` string is hashed with SHA-384 by default;
+`Sha256` is also supported. SHA-512 is not supported because its 64-byte digest
+exceeds the configured reference TPM's qualifying-data capacity.
+The raw digest is covered by the TPM
+quote signature in `extraData`, not by the TEE report. A receiving service must
+support this schema and validate the quote and digest using the same algorithm.
+This does not change `IsolationInfo.Evidence.RunTimeData`, the platform runtime
+claims accompanying the TEE report. Existing `attest_guest` calls remain legacy.
+
 ### Decomposed Evidence Collection
 
 For finer control, collect evidence and build the report in stages:

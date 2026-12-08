@@ -7,6 +7,7 @@
 //!
 //! - [`ImdsClient::get_vcek_chain`] — AMD SEV-SNP VCEK certificate chain.
 //! - [`ImdsClient::get_td_quote`]   — Intel TDX TD Quote.
+//! - [`ImdsClient::get_arm_id`]     — VM Azure Resource Manager resource ID.
 
 use reqwest::blocking::Client;
 use std::io;
@@ -31,7 +32,7 @@ fn throttle_delay(attempt: u32, retry_after: Option<&reqwest::header::HeaderValu
         .unwrap_or(THROTTLE_BASE_DELAY * 2u32.pow(attempt - 1))
 }
 
-/// Subset IMDS client for platform endorsements (SNP VCEK chain + TDX quote).
+/// Subset IMDS client for platform endorsements and VM metadata.
 ///
 /// Network errors are mapped to [`io::Error`].
 pub struct ImdsClient {
@@ -124,6 +125,19 @@ impl ImdsClient {
             return Err(io::Error::other("IMDS returned empty region"));
         }
         Ok(region)
+    }
+
+    /// Fetch the VM's Azure Resource Manager resource ID from IMDS.
+    ///
+    /// Queries `instance/compute/resourceId` in text form. Empty responses are
+    /// rejected so callers can distinguish unavailable metadata from a valid ID.
+    pub fn get_arm_id(&self) -> io::Result<String> {
+        const RESOURCE_ID_ENDPOINT: &str = "http://169.254.169.254/metadata/instance/compute/resourceId?api-version=2021-01-01&format=text";
+        let arm_id = self.get_text(RESOURCE_ID_ENDPOINT)?.trim().to_string();
+        if arm_id.is_empty() {
+            return Err(io::Error::other("IMDS returned empty ArmID"));
+        }
+        Ok(arm_id)
     }
 
     /// Fetch the AMD SEV-SNP VCEK certificate chain from Azure THIM / IMDS.
@@ -636,5 +650,56 @@ mod tests {
             err.to_string().contains("status 404"),
             "expected propagated status error: {err}"
         );
+    }
+
+    fn fake_get_text_arm_id(_self: &ImdsClient, url: &str) -> io::Result<String> {
+        assert_eq!(
+            url,
+            "http://169.254.169.254/metadata/instance/compute/resourceId?api-version=2021-01-01&format=text"
+        );
+        Ok("  /subscriptions/test/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm\n".into())
+    }
+
+    #[test]
+    fn get_arm_id_trims_body() {
+        let _guard = inject_guard();
+        let mut injector = InjectorPP::new();
+        unsafe {
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(ImdsClient::get_text))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(fake_get_text_arm_id));
+        }
+        assert_eq!(
+            ImdsClient::new().get_arm_id().unwrap(),
+            "/subscriptions/test/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm"
+        );
+    }
+
+    #[test]
+    fn get_arm_id_empty_body_errors() {
+        let _guard = inject_guard();
+        let mut injector = InjectorPP::new();
+        unsafe {
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(ImdsClient::get_text))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(fake_get_text_empty));
+        }
+        let error = ImdsClient::new().get_arm_id().unwrap_err();
+        assert!(error.to_string().contains("empty ArmID"), "{error}");
+    }
+
+    #[test]
+    fn get_arm_id_non_success_status_propagates() {
+        let _guard = inject_guard();
+        let mut injector = InjectorPP::new();
+        unsafe {
+            injector
+                .when_called_unchecked(injectorpp::func_unchecked!(ImdsClient::get_text))
+                .will_execute_raw_unchecked(injectorpp::func_unchecked!(
+                    fake_get_text_status_error
+                ));
+        }
+        let error = ImdsClient::new().get_arm_id().unwrap_err();
+        assert!(error.to_string().contains("status 404"), "{error}");
     }
 }
