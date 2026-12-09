@@ -218,7 +218,7 @@ enum Commands {
         /// ArmID overrides IMDS; otherwise fetched, or omitted with a warning.
         #[arg(long, value_name = "JSON", conflicts_with = "client_payload")]
         runtime_data: Option<String>,
-        /// Hash of encoded RuntimeData: sha256 or sha384
+        /// Hash of RuntimeData JSON bytes before base64url encoding: sha256 or sha384
         #[arg(
             long,
             value_name = "ALGORITHM",

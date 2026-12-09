@@ -373,17 +373,20 @@ Commands:
         `ArmID` string. If IMDS cannot supply it, a warning is logged and `ArmID`
         is omitted. Caller-supplied `OsInfo` is rejected.
       * That object is base64url-encoded without padding and sent as the top-level
-        `RuntimeData` string. Its exact encoded UTF-8 bytes are hashed with
-        SHA-384 by default. `--runtime-data-hash sha256|sha384` selects the
-        SHA-2 algorithm and requires `--runtime-data`. The raw 32- or 48-byte
-        digest is passed as `TPM2_Quote.qualifyingData`, becoming the
-        signed `TPMS_ATTEST.extraData` field in `TpmInfo.PcrQuote`.
+        `RuntimeData` string. Its original serialized UTF-8 JSON bytes, before
+        base64url encoding, are hashed with SHA-384 by default.
+        `--runtime-data-hash sha256|sha384` selects the SHA-2 algorithm and
+        requires `--runtime-data`. The raw 32- or 48-byte digest is passed as
+        `TPM2_Quote.qualifyingData`, becoming the signed `TPMS_ATTEST.extraData`
+        field in `TpmInfo.PcrQuote`.
       * PCR selection and the quote's RSASSA/SHA-256 signing scheme are unchanged.
         This binds client data to the TPM quote, not the TEE report.
       * `--runtime-data` must contain a JSON object and is mutually exclusive
         with legacy `--client-payload`. Malformed or non-object JSON is rejected.
       * Requires a receiving service that supports this schema and validates the
         quote signature and `RuntimeData` digest using the selected algorithm.
+        Base64url-decode `RuntimeData` and hash those exact bytes without parsing
+        and re-serializing JSON; do not hash the encoded string.
         Without `--runtime-data`, the legacy top-level OS metadata and
         `ClientPayload` format is unchanged. This option is not available for
         TPM-free `tee-attest`. It replaces the experimental `--bind-client-data`
@@ -409,6 +412,11 @@ Commands:
 
 Examples:
 
+On Windows, native argument handling can strip JSON quotes. The JSON examples
+below escape those quotes and scope `Legacy` argument passing to a script block,
+so they work in Windows PowerShell 5.1 and PowerShell 7 without changing the
+rest of the session.
+
 ```powershell
 # Isolation evidence (hex)
 azure-guest-attest isolation-evidence
@@ -425,17 +433,23 @@ azure-guest-attest guest-attest --provider maa --decode
 # Save the request before submitting (also works on TrustedLaunch VMs)
 azure-guest-attest guest-attest --provider maa --save-request .\guest-request.json
 
-# Generate a RuntimeData request with the default SHA-384 binding (no MAA call)
-azure-guest-attest guest-attest --provider loopback --runtime-data '{"nonce":"yooooo"}' --show-request --save-request .\runtime-request.json
+& {
+    $PSNativeCommandArgumentPassing = 'Legacy'
+    $data = '{"nonce":"yooooo"}'.Replace('"', '\"')
 
-# Override ArmID and use SHA-256 instead
-azure-guest-attest guest-attest --provider loopback --runtime-data '{"ArmID":"/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/virtualMachines/<vm>","nonce":"yooooo"}' --runtime-data-hash sha256 --save-request .\runtime-sha256-request.json
+    # Generate a RuntimeData request with the default SHA-384 binding (no MAA call)
+    azure-guest-attest guest-attest --provider loopback --runtime-data $data --show-request --save-request .\runtime-request.json
 
-# Submit RuntimeData to a test endpoint that supports this format
-azure-guest-attest guest-attest --provider maa --endpoint "https://<test-instance>.attest.azure.net" --runtime-data '{"nonce":"yooooo"}' --save-request .\runtime-request.json
+    # Override ArmID and use SHA-256 instead
+    $overrideData = '{"ArmID":"/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/virtualMachines/<vm>","nonce":"yooooo"}'.Replace('"', '\"')
+    azure-guest-attest guest-attest --provider loopback --runtime-data $overrideData --runtime-data-hash sha256 --save-request .\runtime-sha256-request.json
 
-# Generate the unchanged legacy format instead
-azure-guest-attest guest-attest --provider loopback --client-payload '{"nonce":"yooooo"}' --save-request .\legacy-request.json
+    # Submit RuntimeData to a test endpoint that supports this format
+    azure-guest-attest guest-attest --provider maa --endpoint "https://<test-instance>.attest.azure.net" --runtime-data $data --save-request .\runtime-request.json
+
+    # Generate the unchanged legacy format instead
+    azure-guest-attest guest-attest --provider loopback --client-payload $data --save-request .\legacy-request.json
+}
 
 # Require the returned runtime claims to contain the supplied user data
 azure-guest-attest guest-attest --provider maa --user-data utf8:hello --verify-user-data
