@@ -82,12 +82,16 @@ encoding. `OsInfo` cannot be overridden. A non-empty caller-supplied `ArmID`
 string overrides IMDS; otherwise ArmID is fetched from IMDS, or omitted with
 a warning if unavailable. Malformed or non-object caller JSON is rejected.
 
-The exact encoded `RuntimeData` string is hashed with SHA-384 by default;
-`Sha256` is also supported. SHA-512 is not supported because its 64-byte digest
-exceeds the configured reference TPM's qualifying-data capacity.
+The exact serialized UTF-8 JSON bytes are hashed before base64url encoding,
+with SHA-384 by default; `Sha256` is also supported. The same bytes are
+base64url-encoded into `RuntimeData` for transport. SHA-512 is not supported
+because its 64-byte digest exceeds the configured reference TPM's
+qualifying-data capacity.
 The raw digest is covered by the TPM
 quote signature in `extraData`, not by the TEE report. A receiving service must
 support this schema and validate the quote and digest using the same algorithm.
+Base64url-decode `RuntimeData` and hash those exact bytes without parsing and
+re-serializing JSON; do not hash the encoded string.
 This does not change `IsolationInfo.Evidence.RunTimeData`, the platform runtime
 claims accompanying the TEE report. Existing `attest_guest` calls remain legacy.
 

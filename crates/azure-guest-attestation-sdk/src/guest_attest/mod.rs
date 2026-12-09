@@ -291,13 +291,13 @@ where
 // TPM / attestation parameter types
 // ---------------------------------------------------------------------------
 
-/// Encode OS information and caller fields as unpadded base64url JSON.
+/// Serialize OS information and caller fields to UTF-8 JSON bytes.
 /// Fetch ArmID lazily when the caller has not supplied an override.
 pub(crate) fn build_runtime_data(
     os: &OsInfo,
     client_data: &str,
     fetch_arm_id: impl FnOnce() -> io::Result<String>,
-) -> io::Result<String> {
+) -> io::Result<Vec<u8>> {
     let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(client_data)
         .map_err(|error| {
             io::Error::new(
@@ -342,9 +342,8 @@ pub(crate) fn build_runtime_data(
         }),
     );
     data.extend(fields);
-    let json = serde_json::to_vec(&data)
-        .map_err(|error| io::Error::other(format!("RuntimeData serialization: {error}")))?;
-    Ok(base64_url_encode(&json))
+    serde_json::to_vec(&data)
+        .map_err(|error| io::Error::other(format!("RuntimeData serialization: {error}")))
 }
 
 /// A single PCR index/digest pair.
@@ -1149,17 +1148,13 @@ mod tests {
             build: "123".into(),
             pcr_list: vec![0],
         };
-        let encoded = build_runtime_data(
+        let data = build_runtime_data(
             &os,
             r#"{"ArmID":"/subscriptions/test/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm","nonce":"yooooo","count":42,"flag":true,"object":{"x":1},"array":[1,"two"],"nothing":null}"#,
             || panic!("caller-supplied ArmID must skip IMDS"),
         )
         .unwrap();
-        assert!(!encoded.contains(['=', '+', '/']));
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&encoded)
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
@@ -1208,10 +1203,9 @@ mod tests {
     #[test]
     fn runtime_data_fetches_arm_id_or_omits_it_on_error() {
         let os = OsInfo::detect().unwrap();
-        let encoded =
+        let data =
             build_runtime_data(&os, r#"{"nonce":"hello"}"#, || Ok("imds-arm-id".into())).unwrap();
-        let value: serde_json::Value =
-            serde_json::from_slice(&base64_url_decode(&encoded).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(value["ArmID"], "imds-arm-id");
         assert_eq!(value["nonce"], "hello");
 
@@ -1219,12 +1213,11 @@ mod tests {
             .with_test_writer()
             .with_ansi(false)
             .finish();
-        let encoded = tracing::subscriber::with_default(subscriber, || {
+        let data = tracing::subscriber::with_default(subscriber, || {
             build_runtime_data(&os, "{}", || Err(io::Error::other("IMDS unavailable")))
         })
         .unwrap();
-        let value: serde_json::Value =
-            serde_json::from_slice(&base64_url_decode(&encoded).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert!(value.get("ArmID").is_none());
         assert_eq!(value["OsInfo"]["Type"], os.os_type);
     }
@@ -1271,10 +1264,11 @@ mod tests {
             build: params.os_build.clone(),
             pcr_list: vec![0],
         };
-        let encoded = build_runtime_data(&os, r#"{"ArmID":"caller-arm-id","key":"value"}"#, || {
+        let data = build_runtime_data(&os, r#"{"ArmID":"caller-arm-id","key":"value"}"#, || {
             panic!("caller-supplied ArmID must skip IMDS")
         })
         .unwrap();
+        let encoded = base64_url_encode(&data);
         let runtime_json = params.to_json_string_with_runtime_data(&encoded).unwrap();
         let runtime: serde_json::Value = serde_json::from_str(&runtime_json).unwrap();
         let mut expected = v.clone();
